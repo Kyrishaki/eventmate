@@ -6,17 +6,9 @@ import { useOrdersStore } from '@/stores/orders-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useAuthStore } from '@/stores/auth-store';
 import { Order } from '@/types/database';
-import { orderContent } from '@/lib/order-cloud-sync';
 import { getEffectiveOrderStatus } from '@/lib/test-data-filter';
-
-export interface CloudCatalogPayload {
-  events?: DataStoreState['events'];
-  booths?: DataStoreState['booths'];
-  categories?: DataStoreState['categories'];
-  products?: DataStoreState['products'];
-  variants?: DataStoreState['variants'];
-  allocations?: DataStoreState['allocations'];
-}
+import { applyCatalogChanges, backfillLegacyProjects, catalogKeys, diffCatalog, mergeCatalogChanges, summarizeWorkspace } from '@/lib/catalog-sync';
+import type { CatalogChanges, CloudCatalogPayload } from '@/lib/catalog-sync';
 
 export interface CloudSyncSnapshot {
   workspace_id: string;
@@ -44,8 +36,43 @@ let isInitialized = false;
 let syncChannel: ReturnType<ReturnType<typeof createClient>['channel']> | null = null;
 let saveDebounceTimer: NodeJS.Timeout | null = null;
 let isApplyingRemoteUpdate = false;
-const catalogBaselines = new Map<string, string>();
-const dirtyCatalogs = new Set<string>();
+const latestSnapshots = new Map<string, number>();
+const pendingCatalogs = new Map<string, CatalogChanges>();
+const catalogSaves = new Map<string, Promise<boolean>>();
+
+function pendingCatalog(workspaceId: string): CatalogChanges {
+  if (!pendingCatalogs.has(workspaceId)) {
+    try {
+      pendingCatalogs.set(workspaceId, JSON.parse(localStorage.getItem(`eventmate_catalog_pending:${workspaceId}`) || '{}'));
+    } catch {
+      pendingCatalogs.set(workspaceId, {});
+    }
+  }
+  return pendingCatalogs.get(workspaceId)!;
+}
+
+function storePendingCatalog(workspaceId: string, changes: CatalogChanges) {
+  pendingCatalogs.set(workspaceId, changes);
+  try {
+    const key = `eventmate_catalog_pending:${workspaceId}`;
+    if (Object.keys(changes).length) localStorage.setItem(key, JSON.stringify(changes));
+    else localStorage.removeItem(key);
+  } catch (error) {
+    console.warn('[CloudSync] Could not retain pending catalog changes on disk:', error);
+  }
+}
+
+function localCatalog(data = useDataStore.getState()): CloudCatalogPayload {
+  return {
+    events: data.events,
+    booths: data.booths,
+    categories: data.categories,
+    products: data.products,
+    variants: data.variants,
+    allocations: data.allocations,
+    workspaces: useWorkspaceStore.getState().workspaces.map(summarizeWorkspace),
+  };
+}
 
 function shouldKeepLocalOrder(localOrder: Order, incomingOrder: Order): boolean {
   const localStatus = getEffectiveOrderStatus(localOrder);
@@ -83,25 +110,26 @@ export function initCloudSync(workspaceId = DEFAULT_WORKSPACE_ID) {
 
     // Layer A: Listen for database changes on public.app_sync_state
     syncChannel.on(
-      'postgres_changes' as any,
+      'postgres_changes',
       {
         event: '*',
         schema: 'public',
         table: 'app_sync_state',
         filter: `workspace_id=eq.${workspaceId}`,
       },
-      (payload: any) => {
-        if (payload?.new && payload.new.updated_by !== clientId) {
-          applyCloudSnapshot(payload.new as CloudSyncSnapshot);
+      (payload) => {
+        const snapshot = payload.new as CloudSyncSnapshot;
+        if (snapshot.workspace_id === workspaceId && snapshot.updated_by !== clientId) {
+          applyCloudSnapshot(snapshot);
         }
       }
     );
 
-    // Layer B: Realtime Mesh Broadcast for zero-latency cross-device sync (< 100ms)
+    // Layer B: Refresh from storage when another client sends a sync notification.
     syncChannel.on(
-      'broadcast' as any,
+      'broadcast',
       { event: 'CATALOG_UPDATE' },
-      ({ payload }: { payload: { clientId: string; catalog: CloudCatalogPayload } }) => {
+      ({ payload }: { payload: { clientId: string } }) => {
         if (payload && payload.clientId !== clientId) {
           void fetchCloudSnapshot(workspaceId);
         }
@@ -109,7 +137,7 @@ export function initCloudSync(workspaceId = DEFAULT_WORKSPACE_ID) {
     );
 
     syncChannel.on(
-      'broadcast' as any,
+      'broadcast',
       { event: 'ORDER_UPSERT' },
       ({ payload }: { payload: { clientId: string; order: Order } }) => {
         if (payload && payload.clientId !== clientId) {
@@ -118,37 +146,13 @@ export function initCloudSync(workspaceId = DEFAULT_WORKSPACE_ID) {
       }
     );
 
-    syncChannel.on(
-      'broadcast' as any,
-      { event: 'REQUEST_CATALOG_SYNC' },
-      ({ payload }: { payload: { clientId: string } }) => {
-        if (payload && payload.clientId !== clientId) {
-          // Send our current catalog to the requesting new peer only if authorized editor
-          if (useAuthStore.getState().canEditData()) {
-            broadcastFullState(workspaceId);
-          }
-        }
-      }
-    );
-
-    syncChannel.on(
-      'broadcast' as any,
-      { event: 'FULL_STATE_ANNOUNCE' },
-      ({ payload }: { payload: { clientId: string; snapshot: CloudSyncSnapshot } }) => {
-        if (payload && payload.clientId !== clientId) {
-          void fetchCloudSnapshot(workspaceId);
-        }
-      }
-    );
-
     // Layer C: Realtime Force-Logout Broadcast when account password is randomized / recycled
     syncChannel.on(
-      'broadcast' as any,
+      'broadcast',
       { event: 'FORCE_LOGOUT_ACCOUNT' },
       ({ payload }: { payload: { accountId: string; username: string; newSessionEpoch: number } }) => {
         if (payload) {
           try {
-            const { useAuthStore } = require('@/stores/auth-store');
             const authState = useAuthStore.getState();
             if (
               authState.user &&
@@ -158,7 +162,7 @@ export function initCloudSync(workspaceId = DEFAULT_WORKSPACE_ID) {
               console.warn('[CloudSync] Account session invalidated remotely by admin. Logging out...');
               authState.logout();
               if (typeof window !== 'undefined' && !window.location.pathname.includes('/login')) {
-                window.location.href = '/login?reason=forced_logout';
+                window.location.assign(new URL('/login?reason=forced_logout', window.location.origin));
               }
             }
           } catch (e) {
@@ -171,12 +175,6 @@ export function initCloudSync(workspaceId = DEFAULT_WORKSPACE_ID) {
     syncChannel.subscribe((status) => {
       if (status === 'SUBSCRIBED') {
         void fetchCloudSnapshot(workspaceId);
-        // Announce our presence to request current catalog from any existing active peer
-        syncChannel?.send({
-          type: 'broadcast',
-          event: 'REQUEST_CATALOG_SYNC',
-          payload: { clientId },
-        });
       } else if (status === 'CHANNEL_ERROR') {
         workspaceStore.setSyncState('pending');
       }
@@ -187,6 +185,12 @@ export function initCloudSync(workspaceId = DEFAULT_WORKSPACE_ID) {
 
   // 3. Setup Zustand auto-sync subscribers: Any local edits automatically sync to cloud & peers
   setupStoreSubscribers(workspaceId);
+  const refresh = () => void fetchCloudSnapshot(workspaceId);
+  window.addEventListener('online', refresh);
+  window.addEventListener('focus', refresh);
+  useAuthStore.subscribe((state, previous) => {
+    if (state.canEditData() && state.user !== previous.user) refresh();
+  });
 }
 
 /**
@@ -201,27 +205,15 @@ function setupStoreSubscribers(workspaceId: string) {
     const authState = useAuthStore.getState();
     if (!authState.canEditData()) return;
 
-    const hasCatalogChanged =
-      state.products !== prevState.products ||
-      state.variants !== prevState.variants ||
-      state.categories !== prevState.categories ||
-      state.allocations !== prevState.allocations ||
-      state.events !== prevState.events ||
-      state.booths !== prevState.booths;
+    queueCatalogChanges(diffCatalog(localCatalog(prevState), localCatalog(state)), workspaceId);
+  });
 
-    if (hasCatalogChanged) {
-      syncCatalogChange(
-        {
-          products: state.products,
-          variants: state.variants,
-          categories: state.categories,
-          allocations: state.allocations,
-          events: state.events,
-          booths: state.booths,
-        },
-        workspaceId
-      );
-    }
+  useWorkspaceStore.subscribe((state, previous) => {
+    if (isApplyingRemoteUpdate || state.workspaces === previous.workspaces || !useAuthStore.getState().canEditData()) return;
+    queueCatalogChanges(diffCatalog(
+      { workspaces: previous.workspaces.map(summarizeWorkspace) },
+      { workspaces: state.workspaces.map(summarizeWorkspace) },
+    ), workspaceId);
   });
 
   // Listen to useOrdersStore (Orders)
@@ -240,7 +232,7 @@ function setupStoreSubscribers(workspaceId: string) {
         return !previous || previous.updated_at !== order.updated_at || previous.order_status !== order.order_status;
       });
 
-      changedOrders.forEach((order) => syncOrderCreated(order, workspaceId));
+      changedOrders.forEach(syncOrderCreated);
     }
   });
 }
@@ -261,24 +253,26 @@ export async function fetchCloudSnapshot(workspaceId = DEFAULT_WORKSPACE_ID): Pr
       .maybeSingle();
 
     if (error) {
-      console.warn('[CloudSync] Cloud table not accessible or RLS active. Falling back to realtime mesh:', error.message);
-      workspaceStore.setSyncState('online');
+      console.warn('[CloudSync] Could not load cloud snapshot:', error.message);
+      workspaceStore.setSyncState('syncFailed');
       return false;
     }
 
     if (data) {
       applyCloudSnapshot(data as CloudSyncSnapshot);
-      workspaceStore.setSyncState(dirtyCatalogs.has(workspaceId) || useOrdersStore.getState().orders.some((o) => o.sync_status === 'pending_sync') ? 'pending' : 'synced');
+      if (useAuthStore.getState().canEditData() && Object.keys(pendingCatalog(workspaceId)).length) {
+        return pushFullStateToCloud(workspaceId);
+      }
+      updateSyncStatus(workspaceId);
       return true;
     } else {
-      // First time initialization: Push local catalog to cloud table
-      const saved = await pushFullStateToCloud(workspaceId);
-      workspaceStore.setSyncState(saved ? 'synced' : 'pending');
-      return saved;
+      if (useAuthStore.getState().canEditData()) return pushFullStateToCloud(workspaceId);
+      workspaceStore.setSyncState('online');
+      return false;
     }
   } catch (err) {
     console.warn('[CloudSync] Error fetching snapshot:', err);
-    workspaceStore.setSyncState('online');
+    workspaceStore.setSyncState('syncFailed');
     return false;
   }
 }
@@ -288,14 +282,30 @@ export async function fetchCloudSnapshot(workspaceId = DEFAULT_WORKSPACE_ID): Pr
  */
 export function applyCloudSnapshot(snapshot: CloudSyncSnapshot) {
   if (!snapshot) return;
+  const revision = Date.parse(snapshot.updated_at);
+  if (revision < (latestSnapshots.get(snapshot.workspace_id) ?? 0)) return;
+  latestSnapshots.set(snapshot.workspace_id, revision);
   const wasApplyingRemoteUpdate = isApplyingRemoteUpdate;
   isApplyingRemoteUpdate = true;
 
   try {
     const { catalog_data, orders_data } = snapshot;
-    if (catalog_data && !dirtyCatalogs.has(snapshot.workspace_id)) {
-      catalogBaselines.set(snapshot.workspace_id, orderContent(catalog_data));
-      applyCatalogDelta(catalog_data, snapshot.workspace_id);
+    if (catalog_data) {
+      const workspaceId = snapshot.workspace_id;
+      const pending = pendingCatalog(workspaceId);
+      const catalog = applyCatalogChanges(catalog_data, pending);
+      const changes = backfillLegacyProjects(localCatalog(), catalog);
+      for (const key of catalogKeys) {
+        const queuedIds = new Set(pending[key]?.map((change) => change.id));
+        const entries = changes[key]?.filter((change) => !queuedIds.has(change.id));
+        if (entries?.length) changes[key] = entries;
+        else delete changes[key];
+      }
+      if (useAuthStore.getState().canEditData()) {
+        // Publish existing project identities so cloud products can be found on another device.
+        queueCatalogChanges(changes, workspaceId);
+      }
+      applyCatalogDelta(applyCatalogChanges(catalog, changes), workspaceId);
     }
 
     if (orders_data && Array.isArray(orders_data)) {
@@ -326,7 +336,7 @@ export function applyCloudSnapshot(snapshot: CloudSyncSnapshot) {
       reconcileAllocationsWithOrders(merged);
 
       // Repair the cloud snapshot when it contained a stale completed copy.
-      terminalOrdersToRepair.forEach((order) => syncOrderCreated(order, snapshot.workspace_id));
+      terminalOrdersToRepair.forEach(syncOrderCreated);
     }
   } finally {
     isApplyingRemoteUpdate = wasApplyingRemoteUpdate;
@@ -339,7 +349,7 @@ export function applyCloudSnapshot(snapshot: CloudSyncSnapshot) {
 export function applyCatalogDelta(delta: CloudCatalogPayload, workspaceId = DEFAULT_WORKSPACE_ID) {
   const wasApplyingRemoteUpdate = isApplyingRemoteUpdate;
   isApplyingRemoteUpdate = true;
-  let repairCompletedEvents = false;
+  const completedEventsToRepair: NonNullable<CloudCatalogPayload['events']> = [];
   try {
     const updates: Partial<DataStoreState> = {};
 
@@ -367,7 +377,7 @@ export function applyCatalogDelta(delta: CloudCatalogPayload, workspaceId = DEFA
         // A stale snapshot from another device must not reopen an event that this
         // device already marked completed for the same schedule.
         if (sameSchedule && localEvent.status === 'completed' && incomingEvent.status !== 'completed') {
-          repairCompletedEvents = true;
+          completedEventsToRepair.push(localEvent);
           return localEvent;
         }
 
@@ -386,9 +396,24 @@ export function applyCatalogDelta(delta: CloudCatalogPayload, workspaceId = DEFA
     if (Object.keys(updates).length > 0) {
       useDataStore.setState(updates);
     }
+    if (Array.isArray(delta.workspaces)) {
+      const { activeWorkspace, workspaces } = useWorkspaceStore.getState();
+      const localById = new Map(workspaces.map((workspace) => [workspace.id, workspace]));
+      const next = delta.workspaces.map((workspace) => ({
+        owner_id: '', updated_at: '', ...localById.get(workspace.id), ...workspace,
+      }));
+      const defaultWorkspace = localById.get(DEFAULT_WORKSPACE_ID);
+      if (defaultWorkspace && !next.some((workspace) => workspace.id === DEFAULT_WORKSPACE_ID)) next.unshift(defaultWorkspace);
+      useWorkspaceStore.setState({
+        workspaces: next,
+        activeWorkspace: next.find((workspace) => workspace.id === activeWorkspace?.id) ?? next[0] ?? null,
+      });
+    }
   } finally {
     isApplyingRemoteUpdate = wasApplyingRemoteUpdate;
-    if (repairCompletedEvents) syncCatalogChange(undefined, workspaceId);
+  }
+  if (useAuthStore.getState().canEditData()) {
+    queueCatalogChanges({ events: completedEventsToRepair.map((row) => ({ id: row.id, row })) }, workspaceId);
   }
 }
 
@@ -418,65 +443,29 @@ export function applyOrderUpsert(order: Order) {
   }
 }
 
-/**
- * Broadcast full state to peer nodes on demand
- */
-export function broadcastFullState(workspaceId = DEFAULT_WORKSPACE_ID) {
-  if (!syncChannel) return;
-  const clientId = getOrCreateClientId();
-  const dataStore = useDataStore.getState();
-  const ordersStore = useOrdersStore.getState();
-
-  const snapshot: CloudSyncSnapshot = {
-    workspace_id: workspaceId,
-    catalog_data: {
-      events: dataStore.events,
-      booths: dataStore.booths,
-      categories: dataStore.categories,
-      products: dataStore.products,
-      variants: dataStore.variants,
-      allocations: dataStore.allocations,
-    },
-    orders_data: ordersStore.orders,
-    updated_at: new Date().toISOString(),
-    updated_by: clientId,
-  };
-
-  syncChannel.send({
-    type: 'broadcast',
-    event: 'FULL_STATE_ANNOUNCE',
-    payload: { clientId, snapshot },
-  });
-}
-
-/**
- * Triggers a catalog sync to Supabase & peer devices (Debounced to prevent network flood)
- */
-export function syncCatalogChange(delta?: CloudCatalogPayload, workspaceId = DEFAULT_WORKSPACE_ID) {
-  dirtyCatalogs.add(workspaceId);
-  useWorkspaceStore.getState().setSyncState('pending');
-  const clientId = getOrCreateClientId();
-
-  // 1. Instant Realtime broadcast to connected peers (< 100ms)
-  if (syncChannel && delta) {
-    syncChannel.send({
-      type: 'broadcast',
-      event: 'CATALOG_UPDATE',
-      payload: { clientId, catalog: delta },
-    });
+function queueCatalogChanges(changes: CatalogChanges, workspaceId: string) {
+  for (const key of catalogKeys) {
+    if (!changes[key]?.length) delete changes[key];
   }
-
-  // 2. Debounced persistence to Supabase app_sync_state table
+  if (!Object.keys(changes).length) return;
+  storePendingCatalog(workspaceId, mergeCatalogChanges(pendingCatalog(workspaceId), changes));
+  useWorkspaceStore.getState().setSyncState('pending');
   if (saveDebounceTimer) clearTimeout(saveDebounceTimer);
   saveDebounceTimer = setTimeout(() => {
-    pushFullStateToCloud(workspaceId);
+    void pushFullStateToCloud(workspaceId);
   }, 400);
+}
+
+function updateSyncStatus(workspaceId: string) {
+  const pending = Object.keys(pendingCatalog(workspaceId)).length > 0 ||
+    useOrdersStore.getState().orders.some((order) => order.sync_status === 'pending_sync');
+  useWorkspaceStore.getState().setSyncState(pending ? 'pending' : 'synced');
 }
 
 /**
  * Triggers an order sync to Supabase & peer devices
  */
-export function syncOrderCreated(order: Order, _workspaceId = DEFAULT_WORKSPACE_ID) {
+export function syncOrderCreated(order: Order) {
 
   // One persistence path for automatic sync and manual retries.
   useOrdersStore.setState((state) => ({ orders: state.orders.map((item) =>
@@ -487,67 +476,73 @@ export function syncOrderCreated(order: Order, _workspaceId = DEFAULT_WORKSPACE_
 
 }
 
-/**
- * Push entire local snapshot into Supabase table
- */
-export async function pushFullStateToCloud(workspaceId = DEFAULT_WORKSPACE_ID): Promise<boolean> {
-  const authState = useAuthStore.getState();
-  if (!authState.canEditData()) {
-    // Unauthenticated or viewer/guest sessions cannot overwrite cloud catalog
-    return false;
-  }
+/** Serialize catalog writes in this browser and retry if another device saves first. */
+export function pushFullStateToCloud(workspaceId = DEFAULT_WORKSPACE_ID): Promise<boolean> {
+  const running = catalogSaves.get(workspaceId);
+  if (running) return running;
 
+  const save = saveCatalog(workspaceId).finally(() => catalogSaves.delete(workspaceId));
+  catalogSaves.set(workspaceId, save);
+  return save;
+}
+
+async function saveCatalog(workspaceId: string): Promise<boolean> {
+  if (!useAuthStore.getState().canEditData()) return false;
   const clientId = getOrCreateClientId();
-  const dataStore = useDataStore.getState();
-  const ordersStore = useOrdersStore.getState();
   const workspaceStore = useWorkspaceStore.getState();
-
-  const snapshot: CloudSyncSnapshot = {
-    workspace_id: workspaceId,
-    catalog_data: {
-      events: dataStore.events,
-      booths: dataStore.booths,
-      categories: dataStore.categories,
-      products: dataStore.products,
-      variants: dataStore.variants,
-      allocations: dataStore.allocations,
-    },
-    orders_data: ordersStore.orders,
-    updated_at: new Date().toISOString(),
-    updated_by: clientId,
-  };
-
   try {
     const supabase = createClient();
-    const { data: remote, error: readError } = await supabase.from('app_sync_state')
-      .select('catalog_data,updated_at').eq('workspace_id', workspaceId).maybeSingle();
-    if (readError) { workspaceStore.setSyncState('pending'); return false; }
-    if (remote) {
-      // Refuse a stale whole-catalog overwrite, including a device that has never hydrated.
-      if (catalogBaselines.get(workspaceId) !== orderContent(remote.catalog_data)) {
-        workspaceStore.setSyncState('pending');
-        console.warn('[CloudSync] Catalog conflict: local edits retained; cloud was not overwritten.');
-        return false;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const { data: remote, error: readError } = await supabase.from('app_sync_state')
+        .select('catalog_data,updated_at').eq('workspace_id', workspaceId).maybeSingle();
+      if (readError) throw readError;
+      if (!useAuthStore.getState().canEditData()) return false;
+
+      const pending = pendingCatalog(workspaceId);
+      if (remote && !Object.keys(pending).length) {
+        updateSyncStatus(workspaceId);
+        return true;
       }
-      const { error, data } = await supabase.from('app_sync_state')
-        .update({ catalog_data: snapshot.catalog_data,
-          updated_at: new Date(Math.max(Date.now(), Date.parse(remote.updated_at) + 1)).toISOString(), updated_by: clientId })
-        .eq('workspace_id', workspaceId).eq('updated_at', remote.updated_at).select('workspace_id');
-      if (error || !data?.length) { workspaceStore.setSyncState('pending'); return false; }
-    } else {
-      const { error } = await supabase.from('app_sync_state').insert({ ...snapshot, orders_data: [] });
-      if (error) { workspaceStore.setSyncState('pending'); return false; }
+
+      const catalog = applyCatalogChanges(remote?.catalog_data ?? localCatalog(), pending);
+      const revision = Math.max(Date.now(), remote ? Date.parse(remote.updated_at) + 1 : 0);
+      const updated = { catalog_data: catalog, updated_at: new Date(revision).toISOString(), updated_by: clientId };
+      if (remote) {
+        const { error, data } = await supabase.from('app_sync_state').update(updated)
+          .eq('workspace_id', workspaceId).eq('updated_at', remote.updated_at).select('workspace_id');
+        if (error) throw error;
+        if (!data?.length) continue;
+      } else {
+        const { error } = await supabase.from('app_sync_state')
+          .insert({ ...updated, workspace_id: workspaceId, orders_data: [] });
+        if (error?.code === '23505') continue;
+        if (error) throw error;
+      }
+
+      const remaining = pendingCatalog(workspaceId);
+      const unsaved: CatalogChanges = {};
+      for (const key of catalogKeys) {
+        const saved = new Set(pending[key]);
+        const entries = remaining[key]?.filter((change) => !saved.has(change));
+        if (entries?.length) unsaved[key] = entries;
+      }
+      storePendingCatalog(workspaceId, unsaved);
+      if (revision >= (latestSnapshots.get(workspaceId) ?? 0)) {
+        latestSnapshots.set(workspaceId, revision);
+        applyCatalogDelta(applyCatalogChanges(catalog, unsaved), workspaceId);
+      }
+      updateSyncStatus(workspaceId);
+
+      // Peers fetch the committed snapshot, including when database Realtime is unavailable.
+      void syncChannel?.send({ type: 'broadcast', event: 'CATALOG_UPDATE', payload: { clientId } });
+      if (!Object.keys(unsaved).length) return true;
     }
-    catalogBaselines.set(workspaceId, orderContent(snapshot.catalog_data));
-    const current = useDataStore.getState();
-    const unchanged = Object.entries(snapshot.catalog_data).every(([key, value]) => current[key as keyof CloudCatalogPayload] === value);
-    if (unchanged) dirtyCatalogs.delete(workspaceId);
-    workspaceStore.setSyncState(dirtyCatalogs.has(workspaceId) || useOrdersStore.getState().orders.some((o) => o.sync_status === 'pending_sync') ? 'pending' : 'synced');
-    return true;
-  } catch (err) {
-    console.warn('[CloudSync] Error saving to cloud:', err);
-    return false;
+  } catch (error) {
+    console.warn('[CloudSync] Could not save cloud catalog:', error);
   }
+
+  workspaceStore.setSyncState('syncFailed');
+  return false;
 }
 
 /**
